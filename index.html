@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cutphase · Sample ownership</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#10161c;color:#f6f5ec;font:16px/1.5 system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:5vh 5vw}header,.line{display:flex;justify-content:space-between;align-items:center;gap:1em;flex-wrap:wrap}
+header,b,button,small,output{font:600 14px ui-monospace,monospace;letter-spacing:.025em}
+header{color:#99e5cc;border-bottom:1px solid #3a464d;padding-bottom:16px}
+h1{font-size:clamp(32px,5vw,50px);letter-spacing:-.045em;line-height:1.1;margin:30px 0 14px}
+p{color:#c0cad0;margin:12px 0 24px;max-width:65ch}button{background:#222c35;border:1px solid #475865;color:inherit;border-radius:6px;cursor:pointer;min-height:42px;min-width:42px;padding:8px}
+button:hover{border-color:#96ebcd}button[aria-pressed=true]{color:#10161c;background:#96ebcd}
+section{background:#1c252e;border-radius:14px;padding:clamp(12px,3vw,24px);margin:22px 0}small{color:#becad3}
+.track{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:3px;text-align:center;font:600 clamp(9px,2.3vw,14px) ui-monospace,monospace}
+span{padding:14px 0;background:#97e4c8;color:#132332;border-radius:4px}
+[data-odd]{background:#a7caff}span[data-pulse]{outline:2px solid #ffbd70;outline-offset:2px;z-index:1}
+.legend span{background:none;color:#c0cad0;padding:6px 0} .tag{margin:16px 0 6px;display:block}
+output{color:#ffbd70;line-height:1.7;display:block;margin-top:22px}
+input{accent-color:#ffbd70;width:100%;margin:16px 0 4px}footer{margin:20px 0;color:#9fb1bd;font-size:13px}
+</style>
+<main>
+<header>CUTPHASE / 01 <small>48 kHz • 30000/1001 fps</small></header>
+<h1>Which frame gets the click?</h1>
+<p>Both edits contain 8,008 samples per channel. Move the source start and watch the first cut. Each square shows the local video frame that receives one sample. The orange outline marks the click.</p>
+<div class="line"><b>Source start frame</b><div id="choices"><button>0</button> <button>1</button> <button>2</button> <button>3</button> <button>4</button></div></div>
+<section>
+<small>Local sample offset</small>
+<div class="track legend" id="axis"></div>
+<b class="tag">Preserve source phase</b><div class="track" id="exact"></div>
+<b class="tag">Restart at zero</b><div class="track" id="wrong"></div>
+<label for="pulse"><output id="readout" aria-live="polite"></output></label>
+<input type="range" id="pulse" min="1597" max="1605" value="1601" aria-label="Click sample offset">
+</section>
+<div class="line"><b>All five frames</b><button id="reset">Reset example</button></div>
+<p id="summary"></p>
+<footer>Source indices and local frames start at zero. Each frame includes its left edge and excludes its right edge. This offline calculator illustrates the rule. Run npm run verify to check the receipts.</footer>
+</main>
+<script type="module">
+// BEGIN shared module
+// All sample offsets and video indices are zero-based. Units are per channel.
+export function schedule(input) {
+  const { mode, epoch, numerator, denominator, hz, start, count } = input;
+  if (mode !== 'cfr' || epoch !== 'shared-zero')
+    throw new Error('Need constant frame rate and a shared zero epoch');
+  if (![numerator, denominator, hz, start, count].every(Number.isSafeInteger) ||
+      Math.min(numerator, denominator, hz, count) < 1 || start < 0 || count > 100000)
+    throw new RangeError('Require safe integers, positive rates, start >= 0 and count in 1..100000');
+  const [n,d,h,s] = [numerator,denominator,hz,start].map(BigInt);
+  if (h*d < n) throw new RangeError('Need at least one sample per frame');
+  function boundary(k) {
+    return (2n*k*h*d+n)/(2n*n);
+  }
+  const anchor = boundary(s);
+  const cuts = Array.from({length:count+1}, (_,i) => {
+    const x = boundary(s+BigInt(i))-anchor;
+    if (x > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('Local offset exceeds safe range');
+    return Number(x);
+  });
+  return { sourceOffset: String(anchor), cuts };
+}
+
+// Pass the monotone cuts returned by schedule. null denotes outside the clip.
+export function owner(cuts, x) {
+  if (!Number.isSafeInteger(x) || x < 0 || x >= cuts.at(-1)) return null;
+  let low=0, high=cuts.length-1;
+  while (low+1 < high) {
+    const mid=Math.floor((low+high)/2);
+    if (cuts[mid] <= x) low=mid;
+    else high=mid;
+  }
+  return low;
+}
+
+export function audit(input, proposed) {
+  const {cuts} = schedule(input);
+  if (!Array.isArray(proposed) || proposed.length !== cuts.length ||
+      proposed[0] !== 0 || Array.from(proposed).some((x,i) =>
+        !Number.isSafeInteger(x) || (i>0 && x<=proposed[i-1])))
+    throw new Error('Expected increasing integer boundaries including zero and end');
+  const edge=cuts.findIndex((x,i)=>x!==proposed[i]);
+  if (edge === -1) return {ok:true};
+  const pulse = Math.min(cuts[edge],proposed[edge]);
+  return {ok:false, edge, pulse, expected:owner(cuts,pulse), observed:owner(proposed,pulse)};
+}
+
+export const fixture = Object.freeze({
+  mode:'cfr', epoch:'shared-zero', numerator:30000, denominator:1001, hz:48000, start:1, count:5
+});
+// END shared module
+const byId=id=>document.getElementById(id);
+const buttons=[...document.querySelectorAll('#choices button')];
+let start=1;
+function render(){
+  buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===start)));
+  const spec={...fixture,start};
+  const a=schedule(spec).cuts,b=schedule({...spec,start:0}).cuts;
+  const x=Number(byId('pulse').value);
+  for(const [id,cuts] of [['axis',null],['exact',a],['wrong',b]]){
+    const cells=Array.from({length:9},(_,i)=>{
+      const y=1597+i,cell=document.createElement('span');
+      if(!cuts){cell.textContent=y;return cell}
+      const frame=owner(cuts,y);
+      cell.textContent='F'+frame;
+      cell.toggleAttribute('data-odd',frame%2===1);
+      cell.toggleAttribute('data-pulse',y===x);
+      return cell;
+    });
+    byId(id).replaceChildren(...cells);
+  }
+  const left=owner(a,x),right=owner(b,x);
+  byId('readout').textContent='At '+x+' → '+(left===right?'both choose F'+left:'source F'+left+' / restart F'+right);
+  const misses=a.flatMap((v,i)=>v===b[i]?[]:[i]);
+  byId('summary').textContent='Source cuts at '+a.slice(1,-1).join(', ')+'. '+
+    (misses.length?'Restart changes '+(misses.length>1?'cuts ':'cut ')+misses.join(' and ')+', even though both end at '+a.at(-1)+'.':'The two schedules agree at this starting phase.');
+}
+buttons.forEach((b,i)=>b.onclick=()=>{start=i;render()});
+byId('pulse').oninput=render;
+byId('reset').onclick=()=>{start=1;byId('pulse').value=1601;render()};
+render();
+</script></html>
